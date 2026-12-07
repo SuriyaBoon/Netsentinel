@@ -23,9 +23,14 @@ import argparse
 import os
 import sys
 import time
-from typing import List, Optional, Set
+from concurrent.futures import ThreadPoolExecutor
+from typing import Dict, List, Optional, Set, Tuple
 
 from . import discovery, scanner, banner, report
+
+# Priority used when the same (protocol, port) is reported by more than one
+# scan mode: keep the most decisive state.
+_STATE_PRIORITY = {"open": 0, "closed": 1, "open|filtered": 2, "filtered": 3}
 
 TOP_100_PORTS = (
     "7,9,13,21,22,23,25,26,37,53,79,80,81,88,106,110,111,113,119,135,139,143,144,"
@@ -79,6 +84,78 @@ def _resolve_live_hosts(args, candidates: List[str], use_color: bool) -> List[st
     return live_hosts
 
 
+def _state_priority(state: str) -> int:
+    """Rank a port state so duplicate mode results keep the strongest answer."""
+    return _STATE_PRIORITY.get(state, len(_STATE_PRIORITY))
+
+
+def _collect_port_results(
+    host: str,
+    ports: List[int],
+    modes: Set[str],
+    threads: int,
+    timeout: float,
+) -> List[scanner.PortResult]:
+    """Run every enabled scan mode and deduplicate overlapping TCP results."""
+    results: List[scanner.PortResult] = []
+    if "tcp" in modes:
+        results += scanner.tcp_connect_scan(host, ports, threads, timeout)
+    if "syn" in modes:
+        try:
+            results += scanner.tcp_syn_scan(host, ports, threads, timeout)
+        except PermissionError as exc:
+            print(f"[!] {exc}")
+    if "udp" in modes:
+        results += scanner.udp_scan(host, ports, min(threads, 100), max(timeout, 1.5))
+
+    deduped: Dict[Tuple[str, int], scanner.PortResult] = {}
+    for r in results:
+        key = (r.protocol, r.port)
+        current = deduped.get(key)
+        if current is None or _state_priority(r.state) < _state_priority(current.state):
+            deduped[key] = r
+    return sorted(deduped.values(), key=lambda r: (r.port, r.protocol))
+
+
+def _populate_banners(
+    host: str,
+    results: List[scanner.PortResult],
+    banner_enabled: bool,
+    threads: int,
+    timeout: float,
+) -> None:
+    """Grab banners for open TCP ports concurrently, then guess services."""
+    if banner_enabled:
+        open_tcp = [r for r in results if r.state == "open" and r.protocol == "tcp"]
+
+        def grab(result: scanner.PortResult) -> None:
+            result.banner = banner.grab_banner(host, result.port, timeout=timeout + 1)
+
+        workers = min(max(1, threads), max(1, len(open_tcp)))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            list(pool.map(grab, open_tcp))
+
+    for r in results:
+        if banner_enabled:
+            r.service_guess = banner.guess_service(r.port, r.banner)
+        else:
+            r.service_guess = banner.guess_service(r.port, None)
+
+
+def _enrich_with_shodan(host: str, shodan_key: Optional[str]) -> None:
+    """Print optional Shodan context for a host when an API key is provided."""
+    if not shodan_key:
+        return
+    from . import shodan_enrich
+    info = shodan_enrich.enrich(host, shodan_key)
+    if not info:
+        return
+    print(f"  [shodan] org={info['org']} country={info['country']} "
+          f"known_open_ports={info['known_open_ports']}")
+    if info["vulns"]:
+        print(f"  [shodan] known CVEs: {', '.join(info['vulns'][:10])}")
+
+
 def _scan_single_host(
     host: str,
     ports: List[int],
@@ -90,40 +167,14 @@ def _scan_single_host(
     open_only: bool = False,
 ) -> List:
     """Scan one host across all enabled modes and report results."""
-    results = []
-    if "tcp" in modes:
-        results += scanner.tcp_connect_scan(host, ports, threads, timeout)
-    if "syn" in modes:
-        try:
-            results += scanner.tcp_syn_scan(host, ports, threads, timeout)
-        except PermissionError as exc:
-            print(f"[!] {exc}")
-    if "udp" in modes:
-        results += scanner.udp_scan(host, ports, min(threads, 100), max(timeout, 1.5))
+    results = _collect_port_results(host, ports, modes, threads, timeout)
 
     if open_only:
         results = [r for r in results if r.state == "open"]
 
-    if "banner" in modes:
-        for r in results:
-            if r.state == "open" and r.protocol == "tcp":
-                r.banner = banner.grab_banner(host, r.port, timeout=timeout + 1)
-            r.service_guess = banner.guess_service(r.port, r.banner)
-    else:
-        for r in results:
-            r.service_guess = banner.guess_service(r.port, None)
-
+    _populate_banners(host, results, "banner" in modes, threads, timeout)
     report.print_host_results(host, results, use_color=use_color)
-
-    if shodan_key:
-        from . import shodan_enrich
-        info = shodan_enrich.enrich(host, shodan_key)
-        if info:
-            print(f"  [shodan] org={info['org']} country={info['country']} "
-                  f"known_open_ports={info['known_open_ports']}")
-            if info["vulns"]:
-                print(f"  [shodan] known CVEs: {', '.join(info['vulns'][:10])}")
-
+    _enrich_with_shodan(host, shodan_key)
     return results
 
 

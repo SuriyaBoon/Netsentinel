@@ -196,7 +196,7 @@ installed separately and are **not** added to `setup.py` `install_requires`.
 # Install dev tools
 pip install pytest ruff "mypy>=1.11,<1.15"
 
-# Run the full test suite (49 loopback-safe tests, no root or network needed)
+# Run the full test suite (58 loopback-safe tests, no root or network needed)
 pytest tests/ -v
 
 # Lint

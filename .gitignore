@@ -8,3 +8,4 @@ venv/
 !package.json
 .DS_Store
 .archify/
+analysis/

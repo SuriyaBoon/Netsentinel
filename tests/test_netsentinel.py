@@ -779,3 +779,54 @@ def test_write_json_report_utf8(tmp_path):
     import json
     parsed = json.loads(text)
     assert parsed["hosts"]["127.0.0.1"][0]["banner"] == "TLS TLSv1.3 | CN=测试.com | expires Dec 31 2026 GMT | HTTP/1.0 200 OK"
+
+
+# --------------------------------------------------------------------------
+# CLI result collection: multi-mode dedup & concurrent banner grabbing (T-12)
+# --------------------------------------------------------------------------
+
+def test_collect_port_results_dedupes_overlapping_tcp_and_syn(monkeypatch):
+    def fake_tcp(host, ports, threads, timeout):
+        return [
+            scanner.PortResult(port=80, protocol="tcp", state="closed"),
+            scanner.PortResult(port=443, protocol="tcp", state="open"),
+        ]
+
+    def fake_syn(host, ports, threads, timeout):
+        return [
+            scanner.PortResult(port=80, protocol="tcp", state="open"),
+            scanner.PortResult(port=443, protocol="tcp", state="filtered"),
+        ]
+
+    monkeypatch.setattr(cli.scanner, "tcp_connect_scan", fake_tcp)
+    monkeypatch.setattr(cli.scanner, "tcp_syn_scan", fake_syn)
+
+    results = cli._collect_port_results(
+        "127.0.0.1", [80, 443], {"tcp", "syn"}, threads=4, timeout=0.2
+    )
+
+    assert len(results) == 2
+    states = {(r.protocol, r.port): r.state for r in results}
+    assert states[("tcp", 80)] == "open"
+    assert states[("tcp", 443)] == "open"
+
+
+def test_populate_banners_grabs_open_tcp_ports_concurrently(monkeypatch):
+    results = [
+        scanner.PortResult(port=p, protocol="tcp", state="open")
+        for p in (80, 443, 8080)
+    ]
+    # A barrier only releases when all three grabs run at the same time.
+    barrier = threading.Barrier(len(results), timeout=5)
+
+    def fake_grab(host, port, timeout=2.0):
+        barrier.wait()
+        return "banner-{}".format(port)
+
+    monkeypatch.setattr(cli.banner, "grab_banner", fake_grab)
+
+    cli._populate_banners("127.0.0.1", results, True, threads=3, timeout=0.5)
+
+    assert [r.banner for r in results] == ["banner-80", "banner-443", "banner-8080"]
+    assert all(r.service_guess is not None for r in results)
+
