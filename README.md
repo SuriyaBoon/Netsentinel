@@ -49,8 +49,8 @@ fingerprint) mirrors real-world enumeration workflows.
 ## Installation
 
 ```bash
-git clone https://github.com/SuriyaBoon/netsentinel.git
-cd netsentinel
+git clone https://github.com/SuriyaBoon/Netsentinel.git
+cd Netsentinel
 pip install -e .
 ```
 
@@ -110,7 +110,7 @@ exit code `2`.
 `--threads` below `1` and `--timeout` at or below `0` — or non-finite values
 such as `nan`, `inf`, and `-inf` — are likewise rejected with
 `[!] Invalid --threads value: must be >= 1` and
-`[!] Invalid --timeout value: must be > 0` (exit code `2`).
+`[!] Invalid --timeout value: must be > 0 (finite)` (exit code `2`).
 
 ### Examples
 
