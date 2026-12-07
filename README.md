@@ -104,8 +104,12 @@ and `host:port` pairs are rejected too: valid IPv6 literals
 `--mode` accepts only `tcp`, `syn`, `udp`, and `banner` (comma-separated).
 Unknown tokens such as `tpc` or an empty value print
 `[!] Invalid --mode value: ...` plus the valid modes and exit with code `2`.
-`--threads` below `1` and `--timeout` at or below `0` are likewise rejected
-with `[!] Invalid --threads value: must be >= 1` and
+`banner` only annotates scan results, so it must be combined with at least one
+scan mode (`tcp`, `syn`, or `udp`); `--mode banner` on its own is rejected with
+exit code `2`.
+`--threads` below `1` and `--timeout` at or below `0` — or non-finite values
+such as `nan`, `inf`, and `-inf` — are likewise rejected with
+`[!] Invalid --threads value: must be >= 1` and
 `[!] Invalid --timeout value: must be > 0` (exit code `2`).
 
 ### Examples
@@ -211,7 +215,7 @@ installed separately and are **not** added to `setup.py` `install_requires`.
 # Install dev tools
 pip install pytest ruff "mypy>=1.11,<1.15"
 
-# Run the full test suite (74 loopback-safe tests, no root or network needed)
+# Run the full test suite (79 loopback-safe tests, no root or network needed)
 pytest tests/ -v
 
 # Lint

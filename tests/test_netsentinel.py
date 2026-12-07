@@ -944,6 +944,26 @@ def test_cli_rejects_zero_timeout(capsys):
     assert "[!] Invalid --timeout value: must be > 0" in captured.out
 
 
+@pytest.mark.parametrize("mode", ["banner", "banner,banner"])
+def test_cli_rejects_banner_only_mode(mode, capsys):
+    """Banner grabbing is an annotation pass, so it cannot run alone (T-14)."""
+    exit_code = cli.main(["--target", "127.0.0.1", "--mode", mode])
+    captured = capsys.readouterr()
+    assert exit_code == 2
+    assert "[!] Invalid --mode value" in captured.out
+    assert "tcp, syn, or udp" in captured.out
+
+
+@pytest.mark.parametrize("timeout", ["nan", "inf", "-inf"])
+def test_cli_rejects_non_finite_timeout(timeout, capsys):
+    """NaN/inf parse as floats but would poison every socket timeout (T-14)."""
+    # "=" form so argparse does not read "-inf" as an option flag.
+    exit_code = cli.main(["--target", "127.0.0.1", "--timeout={}".format(timeout)])
+    captured = capsys.readouterr()
+    assert exit_code == 2
+    assert "[!] Invalid --timeout value: must be > 0" in captured.out
+
+
 def test_populate_banners_skips_pool_without_open_tcp_ports(monkeypatch):
     """No open TCP ports means no ThreadPoolExecutor should be constructed."""
 

@@ -20,6 +20,7 @@ Examples:
 """
 
 import argparse
+import math
 import os
 import sys
 import time
@@ -34,6 +35,10 @@ _STATE_PRIORITY = {"open": 0, "closed": 1, "open|filtered": 2, "filtered": 3}
 
 # Supported --mode tokens; anything else is rejected before any scanning.
 VALID_MODES = {"tcp", "syn", "udp", "banner"}
+
+# Modes that actually perform scans; "banner" only annotates scan results, so
+# at least one of these must be selected alongside it.
+SCAN_MODES = {"tcp", "syn", "udp"}
 
 TOP_100_PORTS = (
     "7,9,13,21,22,23,25,26,37,53,79,80,81,88,106,110,111,113,119,135,139,143,144,"
@@ -191,11 +196,15 @@ def main(argv=None) -> int:
         print(f"[!] Invalid --mode value: {invalid}. "
               f"Valid modes: {', '.join(sorted(VALID_MODES))}")
         return 2
+    if not (modes & SCAN_MODES):
+        print("[!] Invalid --mode value: 'banner' requires at least one scan mode "
+              "(tcp, syn, or udp)")
+        return 2
     if args.threads < 1:
         print("[!] Invalid --threads value: must be >= 1")
         return 2
-    if args.timeout <= 0:
-        print("[!] Invalid --timeout value: must be > 0")
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        print("[!] Invalid --timeout value: must be > 0 (finite)")
         return 2
     use_color = not args.no_color and sys.stdout.isatty()
 
