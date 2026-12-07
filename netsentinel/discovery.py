@@ -8,13 +8,14 @@ still giving reliable liveness results for a home-lab / authorized
 network.
 """
 
+import errno
 import ipaddress
 import platform
 import shutil
 import socket
 import subprocess
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import List
+from typing import List, Tuple
 
 # Fallback probe ports used when ICMP ping isn't available (missing binary,
 # blocked by a firewall, or no raw-socket permission). A host that accepts
@@ -22,6 +23,11 @@ from typing import List
 _FALLBACK_PROBE_PORTS = (80, 443, 22, 445, 3389)
 
 _PING_AVAILABLE = shutil.which("ping") is not None
+
+# connect_ex() returns a platform-specific "connection refused" code when the
+# port is closed but the host itself is reachable. Windows uses WSAECONNREFUSED
+# (10061) instead of the POSIX errno value, so accept both.
+_CONN_REFUSED_CODES = {0, errno.ECONNREFUSED, 111, 61, 10061}
 
 # Maximum number of host IPs to expand from a CIDR network (/16 = 65536 hosts).
 # Larger networks (e.g., /8 = 16.7M) would cause unbounded memory allocation.
@@ -39,7 +45,7 @@ def _tcp_fallback_ping(host: str, timeout_ms: int) -> bool:
             # error (port closed but host reachable) both indicate a live
             # host. Only a timeout tells us nothing.
             result = sock.connect_ex((host, port))
-            if result in (0, 111, 61):  # 0=open, 111=ECONNREFUSED(linux), 61=ECONNREFUSED(mac)
+            if result in _CONN_REFUSED_CODES:
                 return True
         except socket.timeout:
             continue
@@ -101,6 +107,14 @@ def expand_targets(target: str) -> List[str]:
     try:
         network = ipaddress.ip_network(target, strict=False)
     except ValueError:
+        # A slash marks an intended CIDR, and a purely numeric dotted spec
+        # marks an intended IP literal — both must fail loudly instead of
+        # being passed through as hostnames.
+        if "/" in target:
+            raise ValueError(f"Invalid CIDR target: {target!r}")
+        parts = target.split(".")
+        if len(parts) >= 2 and all(p.isdigit() for p in parts):
+            raise ValueError(f"Invalid IP address: {target!r}")
         # Not an IP/CIDR — treat as a hostname/single target
         return [target]
 
@@ -113,6 +127,14 @@ def expand_targets(target: str) -> List[str]:
             )
         return [str(ip) for ip in network.hosts()]
     return [str(network.network_address)]
+
+
+def _host_sort_key(host: str) -> Tuple[int, int, str]:
+    """Sort valid IPs numerically first, then hostnames alphabetically."""
+    try:
+        return (0, int(ipaddress.ip_address(host)), "")
+    except ValueError:
+        return (1, 0, host)
 
 
 def sweep(targets: List[str], threads: int = 50, timeout_ms: int = 800) -> List[str]:
@@ -132,4 +154,4 @@ def sweep(targets: List[str], threads: int = 50, timeout_ms: int = 800) -> List[
                     alive.append(host)
             except Exception:
                 continue
-    return sorted(alive, key=lambda ip: tuple(int(p) for p in ip.split(".")) if ip.count(".") == 3 else (0,))
+    return sorted(alive, key=_host_sort_key)

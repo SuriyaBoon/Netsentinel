@@ -142,6 +142,54 @@ def test_cli_rejects_invalid_targets(bad_target, capsys):
 
 
 # --------------------------------------------------------------------------
+# Windows TCP fallback, CIDR/IP validation, hostname-safe sweep sorting (T-12)
+# --------------------------------------------------------------------------
+
+def test_tcp_fallback_ping_treats_windows_refused_as_alive(monkeypatch):
+    class FakeSocket:
+        def settimeout(self, value):
+            pass
+
+        def connect_ex(self, address):
+            return 10061  # WSAECONNREFUSED on Windows
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(discovery.socket, "socket", lambda *a, **k: FakeSocket())
+    assert discovery._tcp_fallback_ping("192.0.2.10", 800) is True
+
+
+def test_expand_rejects_malformed_slash_cidr():
+    with pytest.raises(ValueError, match="Invalid CIDR target"):
+        discovery.expand_targets("10.0.0.0/99")
+    with pytest.raises(ValueError, match="Invalid CIDR target"):
+        discovery.expand_targets("not-a-network/24")
+
+
+def test_expand_rejects_invalid_numeric_dotted_quad():
+    with pytest.raises(ValueError, match="Invalid IP address"):
+        discovery.expand_targets("999.999.999.999")
+    with pytest.raises(ValueError, match="Invalid IP address"):
+        discovery.expand_targets("192.168.1.999")
+
+
+@pytest.mark.parametrize("bad_target", ["10.0.0.0/99", "999.999.999.999"])
+def test_cli_rejects_malformed_cidr_and_numeric_targets(bad_target, capsys):
+    exit_code = cli.main(["--target", bad_target, "--ports", "22", "--skip-discovery"])
+    captured = capsys.readouterr()
+    assert exit_code == 2
+    assert "Invalid --target value" in captured.out
+
+
+def test_sweep_sorts_mixed_ips_and_hostnames(monkeypatch):
+    monkeypatch.setattr(discovery, "_ping_once", lambda host, timeout_ms=800: True)
+    alive = discovery.sweep(["8.8.8.8", "a.b.c.example", "1.1.1.1"])
+    assert alive == ["1.1.1.1", "8.8.8.8", "a.b.c.example"]
+
+
+
+# --------------------------------------------------------------------------
 # Live scan tests against a local test server
 # --------------------------------------------------------------------------
 
