@@ -178,7 +178,13 @@ def _get_local_ip(dst_ip: str) -> str:
         s.close()
 
 
-def _syn_probe_one(host: str, port: int, timeout: float, src_ip: str) -> PortResult:
+def _syn_probe_one(
+    host: str,
+    port: int,
+    timeout: float,
+    src_ip: str,
+    src_port: Optional[int] = None,
+) -> PortResult:
     """
     Send one raw SYN packet and listen for a reply on a separate raw
     socket. Falls back to 'filtered' on timeout (no distinguishable
@@ -187,7 +193,8 @@ def _syn_probe_one(host: str, port: int, timeout: float, src_ip: str) -> PortRes
     Handles variable IPv4 header length (IP options) by computing IHL
     from the version/IHL byte, and treats any RST flag (0x04) as 'closed'.
     """
-    src_port = random.randint(1025, 65534)
+    if src_port is None:
+        src_port = random.randint(1025, 65534)
 
     send_sock = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_TCP)
     send_sock.setsockopt(socket.IPPROTO_IP, socket.IP_HDRINCL, 1)
@@ -232,9 +239,13 @@ def _syn_probe_one(host: str, port: int, timeout: float, src_ip: str) -> PortRes
                         tcp_flags=0x04, tcp_seq=resp_ack,
                     )
                     send_sock.sendto(rst, (host, 0))
-                elif flags & 0x04:            # RST (bare or RST+ACK)
+                    break
+                if flags & 0x04:              # RST (bare or RST+ACK)
                     state = "closed"
-                break
+                    break
+                # Stray packet on our port pair (e.g. a bare ACK): not a
+                # definitive answer, so keep listening until the deadline.
+                continue
     except PermissionError:
         state = "error:permission-denied (run as root/CAP_NET_RAW)"
     except OSError as exc:
@@ -267,11 +278,20 @@ def _require_raw_socket_privileges() -> None:
 def tcp_syn_scan(host: str, ports: List[int], threads: int, timeout: float) -> List[PortResult]:
     _require_raw_socket_privileges()
     src_ip = _get_local_ip(host)
+    # Give every target port its own source port so concurrent probes never
+    # collide on an ephemeral port (which would mis-attribute replies).
+    if len(ports) <= 64510:
+        src_ports = random.sample(range(1025, 65535), len(ports))
+    else:
+        src_ports = [random.randint(1025, 65534) for _ in ports]
     results = []
     # SYN scan is intentionally lower-concurrency by default since all
     # threads share the same raw receive socket path per host.
     with ThreadPoolExecutor(max_workers=min(threads, 20)) as pool:
-        futures = [pool.submit(_syn_probe_one, host, p, timeout, src_ip) for p in ports]
+        futures = [
+            pool.submit(_syn_probe_one, host, port, timeout, src_ip, src_port)
+            for port, src_port in zip(ports, src_ports)
+        ]
         for future in as_completed(futures):
             results.append(future.result())
     return sorted(results, key=lambda r: r.port)

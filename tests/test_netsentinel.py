@@ -462,9 +462,6 @@ def test_syn_probe_handles_ipv4_options_and_sends_rst(monkeypatch):
     # Build a synthetic SYN/ACK reply with 4-byte IP options (IHL=6 -> 24-byte IP header)
     # IP header (24 bytes): version=4, IHL=6, TTL=64, proto=TCP, src=10.0.0.2, dst=10.0.0.1
     # TCP header (20 bytes): sport=80, dport=40000, seq=1000, ack=2000, flags=SYN+ACK(0x12)
-    import struct
-    import socket
-
     src_ip = "10.0.0.1"
     dst_ip = "10.0.0.2"
     src_port = 40000
@@ -567,9 +564,6 @@ def test_syn_probe_treats_bare_rst_as_closed(monkeypatch):
     Test _syn_probe_one treats bare RST (0x04, no ACK) as closed.
     Feeds a synthetic RST with standard IHL=5 (no IP options).
     """
-    import struct
-    import socket
-
     src_ip = "10.0.0.1"
     dst_ip = "10.0.0.2"
     src_port = 40000
@@ -654,6 +648,74 @@ def test_syn_probe_treats_bare_rst_as_closed(monkeypatch):
     # Assertions
     assert res.state == "closed"
     assert len(send_sock.sent_packets) == 1  # Only SYN sent; no RST teardown needed for RST response
+
+
+def _build_reply_packet(src_ip, dst_ip, src_port, dst_port, flags, seq=1000, ack=2000):
+    """Craft a synthetic IPv4/TCP reply (standard IHL=5) for SYN probe tests."""
+    ip_header = struct.pack(
+        "!BBHHHBBH4s4s",
+        (4 << 4) + 5, 0, 40, 0, 0, 64, socket.IPPROTO_TCP, 0,
+        socket.inet_aton(src_ip), socket.inet_aton(dst_ip),
+    )
+    tcp_header = struct.pack(
+        "!HHLLBBHHH",
+        src_port, dst_port, seq, ack, (5 << 4), flags, 5840, 0, 0,
+    )
+    pseudo = struct.pack(
+        "!4s4sBBH",
+        socket.inet_aton(src_ip), socket.inet_aton(dst_ip),
+        0, socket.IPPROTO_TCP, len(tcp_header),
+    )
+    checksum = scanner._checksum(pseudo + tcp_header)
+    tcp_header = tcp_header[:16] + struct.pack("!H", checksum) + tcp_header[18:]
+    return ip_header + tcp_header
+
+
+def test_syn_probe_ignores_stray_bare_ack(monkeypatch):
+    """A stray bare ACK on our port pair must not end the wait as 'filtered'."""
+    src_ip, dst_ip = "10.0.0.1", "10.0.0.2"
+    src_port, dst_port = 40000, 80
+    stray_ack = _build_reply_packet(dst_ip, src_ip, dst_port, src_port, 0x10)
+    syn_ack = _build_reply_packet(dst_ip, src_ip, dst_port, src_port, 0x12)
+
+    class MockRecvSock:
+        def __init__(self, packets):
+            self._packets = list(packets)
+
+        def settimeout(self, value):
+            pass
+
+        def recvfrom(self, size):
+            if not self._packets:
+                raise socket.timeout
+            return self._packets.pop(0), (dst_ip, 0)
+
+        def close(self):
+            pass
+
+    class MockSendSock:
+        def __init__(self):
+            self.sent_packets = []
+
+        def setsockopt(self, *a, **k):
+            pass
+
+        def sendto(self, data, addr):
+            self.sent_packets.append(data)
+
+        def close(self):
+            pass
+
+    send_sock = MockSendSock()
+    recv_sock = MockRecvSock([stray_ack, syn_ack])
+    socks = iter([send_sock, recv_sock])
+    monkeypatch.setattr(scanner.socket, "socket", lambda *a, **k: next(socks))
+
+    res = scanner._syn_probe_one(dst_ip, dst_port, 0.5, src_ip, src_port=src_port)
+
+    assert res.state == "open"
+    assert len(send_sock.sent_packets) == 2  # SYN, then RST teardown after SYN+ACK
+
 
 def test_shodan_enrich_rejects_private_ip(monkeypatch):
     from netsentinel import shodan_enrich

@@ -32,9 +32,6 @@ WELL_KNOWN_PORTS = {
 # Ports where a TLS handshake is expected before any application data.
 DEFAULT_TLS_PORTS = {443, 465, 993, 995, 6443, 8443, 9443}
 
-# TLS services that greet the client instead of waiting for an HTTP request.
-_TLS_GREETING_PORTS = {465, 993, 995}
-
 # Ports that normally speak HTTPS (and therefore accept a HEAD probe).
 _HTTPS_PORTS = {443, 6443, 8443, 9443}
 
