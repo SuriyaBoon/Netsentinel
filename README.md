@@ -93,6 +93,21 @@ targets containing whitespace, flag-like arguments starting with `-`
 addresses) are rejected with `[!] Invalid --target value: ...` and
 exit code `2`. Hostnames are passed through unchanged.
 
+Because every socket NetSentinel opens is `AF_INET` (IPv4), IPv6 targets
+and `host:port` pairs are rejected too: valid IPv6 literals
+(`2001:db8::1`) report `IPv6 target not supported`, while malformed IPv6
+(`2001:db8::zzzz`) and `example.com:8080` report
+`Invalid target (IPv6 or host:port not supported)`. Both exit with code `2`.
+
+### Mode / thread / timeout validation (`--mode`, `--threads`, `--timeout`)
+
+`--mode` accepts only `tcp`, `syn`, `udp`, and `banner` (comma-separated).
+Unknown tokens such as `tpc` or an empty value print
+`[!] Invalid --mode value: ...` plus the valid modes and exit with code `2`.
+`--threads` below `1` and `--timeout` at or below `0` are likewise rejected
+with `[!] Invalid --threads value: must be >= 1` and
+`[!] Invalid --timeout value: must be > 0` (exit code `2`).
+
 ### Examples
 
 ```bash
@@ -196,7 +211,7 @@ installed separately and are **not** added to `setup.py` `install_requires`.
 # Install dev tools
 pip install pytest ruff "mypy>=1.11,<1.15"
 
-# Run the full test suite (58 loopback-safe tests, no root or network needed)
+# Run the full test suite (74 loopback-safe tests, no root or network needed)
 pytest tests/ -v
 
 # Lint

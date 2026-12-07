@@ -112,11 +112,23 @@ def expand_targets(target: str) -> List[str]:
         # being passed through as hostnames.
         if "/" in target:
             raise ValueError(f"Invalid CIDR target: {target!r}")
+        # Every NetSentinel socket is AF_INET, so a colon is never meaningful:
+        # it is either a malformed/IPv6 literal or a "host:port" pair, neither
+        # of which the scanner can use as a hostname.
+        if ":" in target:
+            raise ValueError(
+                f"Invalid target (IPv6 or host:port not supported): {target!r}"
+            )
         parts = target.split(".")
         if len(parts) >= 2 and all(p.isdigit() for p in parts):
             raise ValueError(f"Invalid IP address: {target!r}")
         # Not an IP/CIDR — treat as a hostname/single target
         return [target]
+
+    if network.version != 4:
+        raise ValueError(
+            f"IPv6 target not supported (IPv4 or hostname required): {target!r}"
+        )
 
     # Now enforce CIDR size limit (after successful parsing)
     if network.num_addresses > 1:
@@ -143,7 +155,8 @@ def sweep(targets: List[str], threads: int = 50, timeout_ms: int = 800) -> List[
     Returns the list of hosts that responded (alive).
     """
     alive = []
-    with ThreadPoolExecutor(max_workers=threads) as pool:
+    # Clamp defensively: direct callers may pass threads=0/negative.
+    with ThreadPoolExecutor(max_workers=max(1, threads)) as pool:
         future_to_host = {
             pool.submit(_ping_once, host, timeout_ms): host for host in targets
         }

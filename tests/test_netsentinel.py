@@ -830,3 +830,161 @@ def test_populate_banners_grabs_open_tcp_ports_concurrently(monkeypatch):
     assert [r.banner for r in results] == ["banner-80", "banner-443", "banner-8080"]
     assert all(r.service_guess is not None for r in results)
 
+
+# --------------------------------------------------------------------------
+# SYN hostname resolution & raw socket cleanup (T-13)
+# --------------------------------------------------------------------------
+
+def test_tcp_syn_scan_resolves_hostname_once_to_ipv4(monkeypatch):
+    """A hostname target must be resolved once and the IPv4 form used downstream."""
+    calls = {"gethostbyname": 0}
+    probe_hosts = []
+    seen = {}
+
+    def fake_gethostbyname(host):
+        calls["gethostbyname"] += 1
+        return "127.0.0.1"
+
+    def fake_local_ip(dst_ip):
+        seen["local_ip_arg"] = dst_ip
+        return "127.0.0.1"
+
+    def fake_probe(host, port, timeout, src_ip, src_port=None):
+        probe_hosts.append(host)
+        return scanner.PortResult(port=port, protocol="tcp", state="open")
+
+    monkeypatch.setattr(scanner, "_require_raw_socket_privileges", lambda: None)
+    monkeypatch.setattr(scanner.socket, "gethostbyname", fake_gethostbyname)
+    monkeypatch.setattr(scanner, "_get_local_ip", fake_local_ip)
+    monkeypatch.setattr(scanner, "_syn_probe_one", fake_probe)
+
+    results = scanner.tcp_syn_scan("localhost", [443, 80], threads=2, timeout=0.1)
+
+    assert calls["gethostbyname"] == 1
+    assert seen["local_ip_arg"] == "127.0.0.1"
+    assert probe_hosts == ["127.0.0.1", "127.0.0.1"]
+    assert [r.port for r in results] == [80, 443]
+
+
+def test_tcp_syn_scan_returns_error_results_for_unresolvable_host(monkeypatch):
+    """A failed DNS lookup is reported per port instead of raising."""
+
+    def fake_gethostbyname(host):
+        raise socket.gaierror("name resolution failed")
+
+    monkeypatch.setattr(scanner, "_require_raw_socket_privileges", lambda: None)
+    monkeypatch.setattr(scanner.socket, "gethostbyname", fake_gethostbyname)
+
+    results = scanner.tcp_syn_scan(
+        "does-not-exist.invalid", [443, 80], threads=1, timeout=0.1
+    )
+
+    assert [r.port for r in results] == [80, 443]
+    assert all(r.state.startswith("error:") for r in results)
+
+
+def test_syn_probe_closes_send_socket_when_recv_socket_creation_fails(monkeypatch):
+    """If the second socket() call fails, the already-open send socket is closed."""
+
+    class MockSendSock:
+        def __init__(self):
+            self.closed = False
+
+        def setsockopt(self, *args, **kwargs):
+            pass
+
+        def close(self):
+            self.closed = True
+
+    send_sock = MockSendSock()
+    created = {"count": 0}
+
+    def fake_socket(*args, **kwargs):
+        created["count"] += 1
+        if created["count"] == 1:
+            return send_sock
+        raise OSError("cannot allocate receive socket")
+
+    monkeypatch.setattr(scanner.socket, "socket", fake_socket)
+
+    result = scanner._syn_probe_one(
+        "10.0.0.2", 80, 0.1, "10.0.0.1", src_port=40000
+    )
+
+    assert created["count"] == 2
+    assert send_sock.closed is True
+    assert result.state.startswith("error:")
+
+
+# --------------------------------------------------------------------------
+# CLI --mode / --threads / --timeout validation & idle banner pool skip (T-13)
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize("mode", ["tpc", "", "tcp,tpc", " , "])
+def test_cli_rejects_invalid_modes(mode, capsys):
+    exit_code = cli.main(["--target", "127.0.0.1", "--mode", mode])
+    captured = capsys.readouterr()
+    assert exit_code == 2
+    assert "[!] Invalid --mode value" in captured.out
+    # Valid modes are advertised in the error message.
+    assert "tcp" in captured.out and "syn" in captured.out
+
+
+def test_cli_rejects_zero_threads(capsys):
+    exit_code = cli.main(["--target", "127.0.0.1", "--threads", "0"])
+    captured = capsys.readouterr()
+    assert exit_code == 2
+    assert "[!] Invalid --threads value: must be >= 1" in captured.out
+
+
+def test_cli_rejects_zero_timeout(capsys):
+    exit_code = cli.main(["--target", "127.0.0.1", "--timeout", "0"])
+    captured = capsys.readouterr()
+    assert exit_code == 2
+    assert "[!] Invalid --timeout value: must be > 0" in captured.out
+
+
+def test_populate_banners_skips_pool_without_open_tcp_ports(monkeypatch):
+    """No open TCP ports means no ThreadPoolExecutor should be constructed."""
+
+    class BoomPool:
+        def __init__(self, *args, **kwargs):
+            raise AssertionError("ThreadPoolExecutor should not be created")
+
+    monkeypatch.setattr(cli, "ThreadPoolExecutor", BoomPool)
+    results = [
+        scanner.PortResult(port=80, protocol="tcp", state="closed"),
+        scanner.PortResult(port=53, protocol="udp", state="open"),
+    ]
+
+    cli._populate_banners("127.0.0.1", results, True, threads=4, timeout=0.2)
+
+    assert all(r.banner is None for r in results)
+    assert all(r.service_guess is not None for r in results)
+
+
+# --------------------------------------------------------------------------
+# IPv6 / host:port target rejection (T-13)
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    "bad_target, fragment",
+    [
+        ("2001:db8::zzzz", "Invalid target"),
+        ("2001:db8::1", "IPv6 target not supported"),
+        ("example.com:8080", "Invalid target"),
+    ],
+)
+def test_expand_rejects_ipv6_and_host_port_targets(bad_target, fragment):
+    with pytest.raises(ValueError, match=fragment):
+        discovery.expand_targets(bad_target)
+
+
+@pytest.mark.parametrize("bad_target", ["2001:db8::zzzz", "2001:db8::1", "example.com:8080"])
+def test_cli_rejects_ipv6_and_host_port_targets(bad_target, capsys):
+    exit_code = cli.main(["--target", bad_target, "--ports", "22"])
+    captured = capsys.readouterr()
+    assert exit_code == 2
+    assert "[!] Invalid --target value" in captured.out
+
+

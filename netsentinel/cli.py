@@ -32,6 +32,9 @@ from . import discovery, scanner, banner, report
 # scan mode: keep the most decisive state.
 _STATE_PRIORITY = {"open": 0, "closed": 1, "open|filtered": 2, "filtered": 3}
 
+# Supported --mode tokens; anything else is rejected before any scanning.
+VALID_MODES = {"tcp", "syn", "udp", "banner"}
+
 TOP_100_PORTS = (
     "7,9,13,21,22,23,25,26,37,53,79,80,81,88,106,110,111,113,119,135,139,143,144,"
     "179,199,389,427,443,444,445,465,513,514,515,543,544,548,554,587,631,646,873,"
@@ -128,12 +131,13 @@ def _populate_banners(
     if banner_enabled:
         open_tcp = [r for r in results if r.state == "open" and r.protocol == "tcp"]
 
-        def grab(result: scanner.PortResult) -> None:
-            result.banner = banner.grab_banner(host, result.port, timeout=timeout + 1)
+        if open_tcp:
+            def grab(result: scanner.PortResult) -> None:
+                result.banner = banner.grab_banner(host, result.port, timeout=timeout + 1)
 
-        workers = min(max(1, threads), max(1, len(open_tcp)))
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            list(pool.map(grab, open_tcp))
+            workers = min(max(1, threads), len(open_tcp))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                list(pool.map(grab, open_tcp))
 
     for r in results:
         if banner_enabled:
@@ -180,7 +184,19 @@ def _scan_single_host(
 
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
-    modes = {m.strip().lower() for m in args.mode.split(",")}
+    modes = {m.strip().lower() for m in args.mode.split(",") if m.strip()}
+    unknown_modes = sorted(modes - VALID_MODES)
+    if not modes or unknown_modes:
+        invalid = ", ".join(unknown_modes) if unknown_modes else "(none given)"
+        print(f"[!] Invalid --mode value: {invalid}. "
+              f"Valid modes: {', '.join(sorted(VALID_MODES))}")
+        return 2
+    if args.threads < 1:
+        print("[!] Invalid --threads value: must be >= 1")
+        return 2
+    if args.timeout <= 0:
+        print("[!] Invalid --timeout value: must be > 0")
+        return 2
     use_color = not args.no_color and sys.stdout.isatty()
 
     port_spec = TOP_100_PORTS if args.ports == "top100" else args.ports

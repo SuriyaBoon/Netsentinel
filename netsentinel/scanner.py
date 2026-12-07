@@ -94,7 +94,9 @@ def _tcp_connect_probe(host: str, port: int, timeout: float) -> PortResult:
 
 def tcp_connect_scan(host: str, ports: List[int], threads: int, timeout: float) -> List[PortResult]:
     results = []
-    with ThreadPoolExecutor(max_workers=threads) as pool:
+    # Clamp defensively: direct callers (not just argparse) may pass 0 or a
+    # negative thread count, which ThreadPoolExecutor rejects.
+    with ThreadPoolExecutor(max_workers=max(1, threads)) as pool:
         futures = [pool.submit(_tcp_connect_probe, host, p, timeout) for p in ports]
         for future in as_completed(futures):
             results.append(future.result())
@@ -190,20 +192,29 @@ def _syn_probe_one(
     socket. Falls back to 'filtered' on timeout (no distinguishable
     response), matching Nmap's convention for a silently dropped SYN.
 
+    `host` must already be an IPv4 dotted-quad (tcp_syn_scan resolves
+    hostnames once before dispatching probes).
+
     Handles variable IPv4 header length (IP options) by computing IHL
     from the version/IHL byte, and treats any RST flag (0x04) as 'closed'.
     """
     if src_port is None:
         src_port = random.randint(1025, 65534)
 
-    send_sock = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_TCP)
-    send_sock.setsockopt(socket.IPPROTO_IP, socket.IP_HDRINCL, 1)
-
-    recv_sock = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_TCP)
-    recv_sock.settimeout(timeout)
+    # Both sockets are created inside the try block so a failure while opening
+    # the receive socket still runs the finally block, which closes whichever
+    # socket(s) were already opened instead of leaking a file descriptor.
+    send_sock: Optional[socket.socket] = None
+    recv_sock: Optional[socket.socket] = None
 
     state = "filtered"
     try:
+        send_sock = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_TCP)
+        send_sock.setsockopt(socket.IPPROTO_IP, socket.IP_HDRINCL, 1)
+
+        recv_sock = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_TCP)
+        recv_sock.settimeout(timeout)
+
         packet = _build_tcp_packet(src_ip, host, src_port, port)
         send_sock.sendto(packet, (host, 0))
 
@@ -251,8 +262,10 @@ def _syn_probe_one(
     except OSError as exc:
         state = f"error:{exc}"
     finally:
-        send_sock.close()
-        recv_sock.close()
+        if send_sock is not None:
+            send_sock.close()
+        if recv_sock is not None:
+            recv_sock.close()
 
     return PortResult(port=port, protocol="tcp", state=state)
 
@@ -277,7 +290,19 @@ def _require_raw_socket_privileges() -> None:
 
 def tcp_syn_scan(host: str, ports: List[int], threads: int, timeout: float) -> List[PortResult]:
     _require_raw_socket_privileges()
-    src_ip = _get_local_ip(host)
+    # NetSentinel crafts AF_INET packets by hand, so resolve the target to an
+    # IPv4 dotted-quad once up front: inet_aton() (src/dst packing) and the
+    # inet_ntoa(iph[8]) reply check below both require an IP literal, and a
+    # hostname such as "localhost" must never reach them raw.
+    try:
+        dst_ip = socket.gethostbyname(host)
+    except (socket.gaierror, OSError) as exc:
+        # Unresolvable target is a per-port error, not a crash.
+        return [
+            PortResult(port=p, protocol="tcp", state=f"error:{exc}")
+            for p in sorted(ports)
+        ]
+    src_ip = _get_local_ip(dst_ip)
     # Give every target port its own source port so concurrent probes never
     # collide on an ephemeral port (which would mis-attribute replies).
     if len(ports) <= 64510:
@@ -286,10 +311,11 @@ def tcp_syn_scan(host: str, ports: List[int], threads: int, timeout: float) -> L
         src_ports = [random.randint(1025, 65534) for _ in ports]
     results = []
     # SYN scan is intentionally lower-concurrency by default since all
-    # threads share the same raw receive socket path per host.
-    with ThreadPoolExecutor(max_workers=min(threads, 20)) as pool:
+    # threads share the same raw receive socket path per host. Clamp to >= 1
+    # so direct callers passing threads=0 cannot crash the executor.
+    with ThreadPoolExecutor(max_workers=max(1, min(threads, 20))) as pool:
         futures = [
-            pool.submit(_syn_probe_one, host, port, timeout, src_ip, src_port)
+            pool.submit(_syn_probe_one, dst_ip, port, timeout, src_ip, src_port)
             for port, src_port in zip(ports, src_ports)
         ]
         for future in as_completed(futures):
@@ -324,7 +350,8 @@ def _udp_probe(host: str, port: int, timeout: float) -> PortResult:
 
 def udp_scan(host: str, ports: List[int], threads: int, timeout: float) -> List[PortResult]:
     results = []
-    with ThreadPoolExecutor(max_workers=threads) as pool:
+    # Clamp defensively for direct callers that bypass argparse validation.
+    with ThreadPoolExecutor(max_workers=max(1, threads)) as pool:
         futures = [pool.submit(_udp_probe, host, p, timeout) for p in ports]
         for future in as_completed(futures):
             results.append(future.result())
